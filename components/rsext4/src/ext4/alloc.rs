@@ -25,20 +25,20 @@ impl Ext4FileSystem {
 
             let bitmap_block = AbsoluteBN::new(desc.block_bitmap());
             let cache_key = CacheKey::new_block(group_idx);
-            let mut alloc_res: Result<BlockAlloc, Ext4Error> = Err(Ext4Error::no_space());
 
             debug!(
                 "alloc_blocks: candidate group={group_idx} bitmap_block={bitmap_block} starting \
                  contiguous allocation of {count} blocks"
             );
 
+            let bm = self
+                .bitmap_cache
+                .get_or_load(block_dev, cache_key, bitmap_block)?;
+
             if ext4_superblock_has_metadata_csum(&self.superblock) && !desc.is_block_bitmap_uninit()
             {
                 // Validate the current bitmap contents before mutating them so
                 // checksum-protected filesystems fail fast on corruption.
-                let bm = self
-                    .bitmap_cache
-                    .get_or_load(block_dev, cache_key, bitmap_block)?;
                 let expected = ext4_block_bitmap_csum32(&self.superblock, &bm.data);
                 let stored = desc.block_bitmap_csum(&self.superblock);
                 if !desc.block_bitmap_csum_matches(&self.superblock, expected) {
@@ -50,21 +50,13 @@ impl Ext4FileSystem {
                 }
             }
 
-            // The actual allocation happens under the bitmap-cache mutation so
-            // the updated bitmap bytes remain coherent with cache state.
-            self.bitmap_cache
-                .modify(block_dev, cache_key, bitmap_block, |data| {
-                    alloc_res = self
-                        .block_allocator
-                        .alloc_contiguous_blocks(data, group_idx, count);
-                })?;
-
-            // Check the allocation result *before* doing any mutable descriptor
-            // work. If the bitmap had no free block despite the descriptor claiming
-            // otherwise, the group is stale/inconsistent (e.g. dirty unmount with
-            // lazy initialisation). Skip to the next group instead of failing
-            // immediately so that groups with consistent bitmaps are still tried.
-            let alloc = match alloc_res {
+            // Search on a scratch copy first so unsuccessful scans in fragmented
+            // groups do not dirty the cached bitmap (matching upstream #2718).
+            let mut candidate = bm.data.clone();
+            let alloc = match self
+                .block_allocator
+                .alloc_contiguous_blocks(&mut candidate, group_idx, count)
+            {
                 Ok(a) => a,
                 Err(e) if e.code == Errno::ENOSPC => {
                     warn!(
@@ -75,6 +67,11 @@ impl Ext4FileSystem {
                 }
                 Err(e) => return Err(e),
             };
+
+            self.bitmap_cache
+                .modify(block_dev, cache_key, bitmap_block, |data| {
+                    data.copy_from_slice(&candidate);
+                })?;
 
             if ext4_superblock_has_metadata_csum(&self.superblock) {
                 let sb = self.superblock;

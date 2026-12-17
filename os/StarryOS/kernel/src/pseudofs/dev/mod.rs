@@ -53,7 +53,7 @@ use spin::Once;
 
 #[cfg(feature = "sg2002")]
 pub static ION_DEVICE: Once<Arc<ion::IonDevice>> = Once::new();
-#[cfg(feature = "dev-log")]
+#[cfg(all(feature = "dev-log", not(feature = "race")))]
 pub use log::bind_dev_log;
 use rand::{Rng, SeedableRng, rngs::ChaCha20Rng};
 

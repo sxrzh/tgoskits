@@ -9,7 +9,7 @@ use crate::{
     rdif::{
         config::{
             BLOCK_SIZE, block_addr_for_card, device_info, map_dev_err_to_blk_err, queue_limits,
-            should_split_fifo_request,
+            should_split_fifo_read, should_split_fifo_write,
         },
         device::BlockControl,
         host::BlockHost,
@@ -70,7 +70,7 @@ where
             let dma = self.control.config.dma.as_ref();
             let id = match request.op {
                 rdif_block::RequestOp::Read
-                    if should_split_fifo_request(dma, request.block_count) =>
+                    if should_split_fifo_read(dma, request.block_count) =>
                 {
                     self.submit_split_transfer(
                         raw,
@@ -82,7 +82,7 @@ where
                     )?
                 }
                 rdif_block::RequestOp::Write
-                    if should_split_fifo_request(dma, request.block_count) =>
+                    if should_split_fifo_write(dma, request.block_count) =>
                 {
                     self.submit_split_transfer(
                         raw,

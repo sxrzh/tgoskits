@@ -8,6 +8,9 @@ use alloc::{borrow::ToOwned, vec::Vec};
 
 use ax_std as _;
 
+#[cfg(feature = "race")]
+pub const CMDLINE: &[&str] = &["/bin/sh", "-c", include_str!("init_race.sh")];
+#[cfg(not(feature = "race"))]
 pub const CMDLINE: &[&str] = &["/bin/sh", "-c", include_str!("init.sh")];
 
 #[cfg_attr(target_os = "none", unsafe(no_mangle))]

@@ -560,13 +560,13 @@ impl DataBlockCache {
         dirty_blocks: &[(AbsoluteBN, u64, Vec<u8>)],
         block_size: usize,
     ) -> Ext4Result<()> {
-        let max_part_size = BLOCK_SIZE * 100;
+        let max_part_blocks: usize = 100;
         let mut idx = 0usize;
         while idx < dirty_blocks.len() {
             let (start_block, ..) = dirty_blocks[idx];
             let mut run_len = 1usize;
 
-            while idx + run_len < dirty_blocks.len() && run_len <= max_part_size {
+            while idx + run_len < dirty_blocks.len() && run_len < max_part_blocks {
                 let expected = start_block.checked_add_usize(run_len)?;
                 if dirty_blocks[idx + run_len].0 == expected {
                     run_len += 1;

@@ -1662,8 +1662,11 @@ fn log_adma_fallback_once(direction: &str, err: Error) {
 }
 
 pub(crate) fn event_from_status(normal: u16, error: u16) -> Event {
-    if normal & NORMAL_INT_ERROR != 0 {
-        Event::Error { normal, error }
+    if normal & NORMAL_INT_ERROR != 0 || error != 0 {
+        Event::Error {
+            normal: normal | NORMAL_INT_ERROR,
+            error,
+        }
     } else if normal & NORMAL_INT_XFER_COMPLETE != 0 {
         Event::TransferComplete
     } else if normal & NORMAL_INT_BUFFER_READ_READY != 0 {
@@ -1752,11 +1755,10 @@ impl SdioIrqHandle for SdhciIrqHandle {
 fn handle_irq_core(irq: &host::IrqCore) -> Event {
     let generation = irq.state.generation();
     let normal = read_u16(irq.base_addr, REG_NORMAL_INT_STATUS);
-    let error = if normal & NORMAL_INT_ERROR != 0 {
-        read_u16(irq.base_addr, REG_ERROR_INT_STATUS)
-    } else {
-        0
-    };
+    // Error status has its own enable bits; read it unconditionally so errors
+    // are preserved even if the controller does not raise the summary bit
+    // alongside them (matching upstream #2638).
+    let error = read_u16(irq.base_addr, REG_ERROR_INT_STATUS);
 
     if normal != 0 {
         write_u16(irq.base_addr, REG_NORMAL_INT_STATUS, normal);
@@ -1764,6 +1766,11 @@ fn handle_irq_core(irq: &host::IrqCore) -> Event {
     if error != 0 {
         write_u16(irq.base_addr, REG_ERROR_INT_STATUS, error);
     }
+    let normal = if error == 0 {
+        normal & !NORMAL_INT_ERROR
+    } else {
+        normal | NORMAL_INT_ERROR
+    };
     irq.state.cache_if_current(generation, normal, error);
 
     event_from_status(normal, error)

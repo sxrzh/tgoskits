@@ -51,6 +51,9 @@ const IO_SDIO0_D2: usize = 0xa10;
 const IO_SDIO0_D3: usize = 0xa14;
 const IO_PULL_UP: u8 = 1 << 2;
 const IO_PULL_DOWN: u8 = 1 << 3;
+const IO_DRIVE_STRENGTH_SHIFT: u8 = 5;
+const IO_DRIVE_STRENGTH_MASK: u8 = 0b111 << IO_DRIVE_STRENGTH_SHIFT;
+const IO_DRIVE_STRENGTH_LEVEL2: u8 = 2 << IO_DRIVE_STRENGTH_SHIFT;
 
 const REG_HOST_CONTROL1: usize = 0x28;
 const REG_HOST_CONTROL2: usize = 0x3e;
@@ -272,6 +275,18 @@ impl Cv181xSdhci {
             IO_SDIO0_D3,
         ] {
             set_pull(pinmux, off, set, clear);
+        }
+        if !reset {
+            for off in [
+                IO_SDIO0_CLK,
+                IO_SDIO0_CMD,
+                IO_SDIO0_D0,
+                IO_SDIO0_D1,
+                IO_SDIO0_D2,
+                IO_SDIO0_D3,
+            ] {
+                set_drive_strength(pinmux, off, IO_DRIVE_STRENGTH_LEVEL2);
+            }
         }
     }
 
@@ -579,6 +594,11 @@ fn set_pull(base: NonNull<u8>, off: usize, set: u8, clear: u8) {
     write_u8(base, off, next);
 }
 
+fn set_drive_strength(base: NonNull<u8>, off: usize, level: u8) {
+    let next = (read_u8(base, off) & !IO_DRIVE_STRENGTH_MASK) | (level & IO_DRIVE_STRENGTH_MASK);
+    write_u8(base, off, next);
+}
+
 fn read_u8(base: NonNull<u8>, off: usize) -> u8 {
     // SAFETY: caller-provided MMIO base covers the documented byte register.
     unsafe { core::ptr::read_volatile(base.as_ptr().add(off) as *const u8) }
@@ -681,6 +701,14 @@ mod tests {
         assert_eq!(read_u8(pinmux, PINMUX_SDIO0_PWR_EN), 0x7);
         assert_eq!(read_u8(pinmux, IO_SDIO0_CMD) & IO_PULL_UP, IO_PULL_UP);
         assert_eq!(read_u8(pinmux, IO_SDIO0_CMD) & IO_PULL_DOWN, 0);
+        assert_eq!(
+            read_u8(pinmux, IO_SDIO0_CLK) & IO_DRIVE_STRENGTH_MASK,
+            IO_DRIVE_STRENGTH_LEVEL2
+        );
+        assert_eq!(
+            read_u8(pinmux, IO_SDIO0_D0) & IO_DRIVE_STRENGTH_MASK,
+            IO_DRIVE_STRENGTH_LEVEL2
+        );
         assert_eq!(
             read_u32(core.base(), CVI_PHY_TX_RX_DLY),
             PHY_TX_RX_DLY_DS_HS

@@ -154,7 +154,7 @@ impl<B: BlockDevice> BlockDev<B> {
             return Err(Ext4Error::buffer_too_small(buffer.len(), required_size));
         }
 
-        self.dev.read(buffer, block_id, count)
+        self.dev.read(&mut buffer[..required_size], block_id, count)
     }
 
     /// Writes `count` blocks directly from `buffer` (bypasses the cache).
@@ -175,7 +175,7 @@ impl<B: BlockDevice> BlockDev<B> {
             return Err(Ext4Error::buffer_too_small(buffer.len(), required_size));
         }
 
-        self.dev.write(buffer, block_id, count)?;
+        self.dev.write(&buffer[..required_size], block_id, count)?;
 
         for off in 0..count {
             let target = block_id.checked_add(off)?;

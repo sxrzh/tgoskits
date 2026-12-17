@@ -58,7 +58,13 @@ mod tests {
         assert_eq!(config.capacity_blocks, 16);
         assert!(config.irq_driven);
         assert!(!config.uses_dma());
-        assert_eq!(limits.max_blocks_per_request, 1);
-        assert_eq!(limits.max_segment_size, protocol_rdif::BLOCK_SIZE);
+        assert_eq!(
+            limits.max_blocks_per_request,
+            protocol_rdif::config::FIFO_MAX_BLOCKS_PER_REQUEST
+        );
+        assert_eq!(
+            limits.max_segment_size,
+            protocol_rdif::BLOCK_SIZE * protocol_rdif::config::FIFO_MAX_BLOCKS_PER_REQUEST as usize
+        );
     }
 }

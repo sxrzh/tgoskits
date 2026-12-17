@@ -15,20 +15,24 @@ use crate::{
     mm::{copy_from_kernel, load_user_app, new_user_aspace_empty},
     pseudofs::{self, dev::tty},
     task::{ProcessData, ProcessImage, Thread, add_task_to_table, new_user_task, spawn_alarm_task},
-    tracepoint::tracepoint_init,
 };
+#[cfg(not(feature = "race"))]
+use crate::tracepoint::tracepoint_init;
 
 /// Initialize and run initproc.
 pub fn init(args: &[String], envs: &[String]) {
     static_keys::global_init();
-    tracepoint_init().expect("Failed to initialize tracepoints");
-
-    crate::ebpf::init_ebpf();
-    crate::perf::perf_event_init();
-    crate::kmod::init_kmod();
+    #[cfg(not(feature = "race"))]
+    {
+        tracepoint_init().expect("Failed to initialize tracepoints");
+        crate::ebpf::init_ebpf();
+        crate::perf::perf_event_init();
+        crate::kmod::init_kmod();
+    }
 
     pseudofs::mount_all().expect("Failed to mount pseudofs");
     spawn_alarm_task();
+    #[cfg(not(feature = "race"))]
     pseudofs::usbfs::start_event_pump();
 
     ax_alloc::register_page_reclaim_fn(ax_fs_ng::vfs::page_cache_reclaim);

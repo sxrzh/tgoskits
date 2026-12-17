@@ -35,13 +35,19 @@ fn block_control(config: BlockConfig) -> Arc<BlockControl<MockHost>> {
 }
 
 #[test]
-fn fifo_config_limits_single_block_requests() {
-    let config = BlockConfig::fifo("test-sdmmc", 8, true);
+fn fifo_config_limits_multi_block_requests() {
+    let config = BlockConfig::fifo("test-sdmmc", 128, true);
     let limits = queue_limits(&config, DEFAULT_DMA_MASK);
 
     assert_eq!(limits.max_inflight, 1);
-    assert_eq!(limits.max_blocks_per_request, 1);
-    assert_eq!(limits.max_segment_size, BLOCK_SIZE);
+    assert_eq!(
+        limits.max_blocks_per_request,
+        super::config::FIFO_MAX_BLOCKS_PER_REQUEST
+    );
+    assert_eq!(
+        limits.max_segment_size,
+        BLOCK_SIZE * super::config::FIFO_MAX_BLOCKS_PER_REQUEST as usize
+    );
     assert!(!limits.supports_flush);
 }
 
@@ -164,7 +170,7 @@ fn fifo_split_wrong_request_id_does_not_advance_child() {
     let mut segments =
         [unsafe { rdif_block::Buffer::from_raw_parts(backing.as_mut_ptr(), 0, backing.len()) }];
     let request = Request {
-        op: rdif_block::RequestOp::Read,
+        op: rdif_block::RequestOp::Write,
         lba: 0,
         block_count: 4,
         segments: &mut segments,
@@ -178,7 +184,7 @@ fn fifo_split_wrong_request_id_does_not_advance_child() {
         rdif_block::IQueue::poll_request(&mut queue, wrong_id),
         Ok(RequestStatus::Pending)
     );
-    raw.with_mut(|raw| assert_eq!(raw.host().read_sizes, alloc::vec![BLOCK_SIZE]));
+    raw.with_mut(|raw| assert_eq!(raw.host().write_sizes, alloc::vec![BLOCK_SIZE]));
 
     let mut polls = 0;
     loop {
@@ -186,11 +192,11 @@ fn fifo_split_wrong_request_id_does_not_advance_child() {
         match rdif_block::IQueue::poll_request(&mut queue, id) {
             Ok(RequestStatus::Pending) => {}
             Ok(RequestStatus::Complete) => break,
-            Err(err) => panic!("split read poll failed: {err:?}"),
+            Err(err) => panic!("split write poll failed: {err:?}"),
         }
     }
     assert_eq!(polls, 4);
-    raw.with_mut(|raw| assert_eq!(raw.host().read_sizes, alloc::vec![BLOCK_SIZE; 4]));
+    raw.with_mut(|raw| assert_eq!(raw.host().write_sizes, alloc::vec![BLOCK_SIZE; 4]));
 }
 
 #[test]
@@ -206,7 +212,7 @@ fn fifo_split_error_clears_state_and_allows_later_submit() {
     let mut segments =
         [unsafe { rdif_block::Buffer::from_raw_parts(backing.as_mut_ptr(), 0, backing.len()) }];
     let request = Request {
-        op: rdif_block::RequestOp::Read,
+        op: rdif_block::RequestOp::Write,
         lba: 0,
         block_count: 2,
         segments: &mut segments,
@@ -831,7 +837,7 @@ fn prepared_dma(size: usize, direction: dma_api::DmaDirection) -> PreparedDma {
 }
 
 #[test]
-fn fifo_read_requests_are_split_to_single_blocks() {
+fn fifo_read_requests_use_multi_block_cmd18() {
     let control = block_control(
         BlockConfig::fifo("mock-sd", 16, false)
             .with_max_blocks_per_request(8)
@@ -857,16 +863,16 @@ fn fifo_read_requests_are_split_to_single_blocks() {
         match rdif_block::IQueue::poll_request(&mut queue, id) {
             Ok(RequestStatus::Pending) => {}
             Ok(RequestStatus::Complete) => break,
-            Err(err) => panic!("split read poll failed: {err:?}"),
+            Err(err) => panic!("multi-block read poll failed: {err:?}"),
         }
     }
-    assert_eq!(polls, 8);
+    assert_eq!(polls, 1);
 
     raw.with_mut(|raw| {
         assert_eq!(
             raw.host().read_sizes,
-            alloc::vec![BLOCK_SIZE; 8],
-            "FIFO read should avoid CMD18 multi-block requests on hosts without DMA"
+            alloc::vec![8 * BLOCK_SIZE],
+            "FIFO read should issue one multi-block CMD18 request"
         );
         assert!(raw.host().write_sizes.is_empty());
     });

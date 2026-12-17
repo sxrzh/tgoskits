@@ -143,20 +143,6 @@ impl IrqState {
         }
     }
 
-    pub(crate) fn clear_all(&self) {
-        let mut cur = self.mailbox.load(Ordering::Acquire);
-        loop {
-            let next = pack_mailbox(mailbox_generation(cur), 0, 0);
-            match self
-                .mailbox
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return,
-                Err(observed) => cur = observed,
-            }
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn pending_normal(&self) -> u16 {
         mailbox_normal(self.mailbox.load(Ordering::Acquire))

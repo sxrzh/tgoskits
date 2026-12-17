@@ -8,9 +8,9 @@ use crate::{BlockTransferMode, Error};
 pub const BLOCK_SIZE: usize = 512;
 pub const DEFAULT_DMA_MASK: u64 = u32::MAX as u64;
 pub const DEFAULT_DMA_MAX_BLOCKS_PER_REQUEST: u32 = u16::MAX as u32 + 1;
-/// Max blocks per FIFO (PIO) request. Allows multi-block CMD18/CMD25 in PIO
-/// mode so each SD command transfers up to this many blocks instead of one,
-/// cutting per-command overhead (each SD command costs ~3ms on SG2002).
+/// Max blocks per FIFO (PIO) read request (`CMD18` with hardware Auto CMD12).
+/// Multi-block reads cut per-command SD round-trip overhead while FIFO writes
+/// stay split to single-block `CMD24` requests.
 pub const FIFO_MAX_BLOCKS_PER_REQUEST: u32 = 64;
 
 #[derive(Clone)]
@@ -137,9 +137,12 @@ pub fn transfer_mode_for_dma(dma: Option<&DeviceDma>) -> BlockTransferMode {
     }
 }
 
-pub(super) fn should_split_fifo_request(dma: Option<&DeviceDma>, block_count: u32) -> bool {
-    let _ = (dma, block_count);
+pub(super) fn should_split_fifo_read(_dma: Option<&DeviceDma>, _block_count: u32) -> bool {
     false
+}
+
+pub(super) fn should_split_fifo_write(dma: Option<&DeviceDma>, block_count: u32) -> bool {
+    dma.is_none() && block_count > 1
 }
 
 pub fn can_fallback_to_fifo(err: Error) -> bool {

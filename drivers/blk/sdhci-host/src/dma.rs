@@ -136,7 +136,6 @@ enum BlockRequestKind {
         cmd_index: u8,
         phase: Phase,
         stage: BlockRequestStage,
-        stop_after_complete: bool,
         response: Option<Response>,
     },
     FifoWrite {
@@ -938,7 +937,6 @@ impl Sdhci {
                 cmd_index: cmd.index,
                 phase,
                 stage: BlockRequestStage::Command,
-                stop_after_complete,
                 response: None,
             },
             DataDirection::Write => BlockRequestKind::FifoWrite {
@@ -1080,7 +1078,7 @@ impl Sdhci {
         };
 
         if stop_after_complete {
-            self.submit_command(&sdmmc_protocol::cmd::CMD12)?;
+            self.submit_chained_command(&sdmmc_protocol::cmd::CMD12)?;
             return Ok(DataCommandPoll::Pending);
         }
 
@@ -1227,12 +1225,10 @@ impl Sdhci {
             return Err(Error::InvalidArgument);
         };
         let stop_after_complete = match &mut active.inner {
-            BlockRequestKind::FifoRead {
-                stop_after_complete,
-                stage,
-                ..
-            }
-            | BlockRequestKind::FifoWrite {
+            // Multi-block FIFO reads already issue hardware Auto CMD12; do not
+            // send a duplicate manual CMD12 afterwards.
+            BlockRequestKind::FifoRead { .. } => false,
+            BlockRequestKind::FifoWrite {
                 stop_after_complete,
                 stage,
                 ..
@@ -1244,7 +1240,7 @@ impl Sdhci {
         };
 
         if stop_after_complete {
-            self.submit_command(&sdmmc_protocol::cmd::CMD12)?;
+            self.submit_chained_command(&sdmmc_protocol::cmd::CMD12)?;
             return Ok(DataCommandPoll::Pending);
         }
 
@@ -1327,14 +1323,27 @@ impl Sdhci {
         phase: Phase,
         write: bool,
     ) -> Result<BlockPoll, Error> {
-        match self.poll_data_complete_with_adma(cmd_index, phase)? {
-            BlockPoll::Pending if !data_line_inhibited(self) => Ok(BlockPoll::Complete),
-            // Some DWCMSHC instances can miss the polling-visible transfer
-            // complete bit for PIO writes. Once the FIFO path has pushed the
-            // last word, DAT0 high is the card-side busy release signal; the
-            // buffer-write-ready bit is not guaranteed to remain asserted at
-            // that point.
-            BlockPoll::Pending if write && fifo_write_not_busy(self) => Ok(BlockPoll::Complete),
+        let fifo_bus_busy = |present: u32| {
+            (present & (PRESENT_CMD_INHIBIT | PRESENT_DAT_INHIBIT)) != 0
+                || (write && present & PRESENT_DAT0_LINE_SIGNAL_LEVEL == 0)
+        };
+        let status = self.poll_data_complete_with_adma(cmd_index, phase)?;
+        let present = self.read_u32(REG_PRESENT_STATE);
+        match status {
+            BlockPoll::Complete => {
+                if fifo_bus_busy(present) {
+                    Ok(BlockPoll::Pending)
+                } else {
+                    Ok(BlockPoll::Complete)
+                }
+            }
+            BlockPoll::Pending if present & PRESENT_DAT_INHIBIT == 0 => {
+                if fifo_bus_busy(present) {
+                    Ok(BlockPoll::Pending)
+                } else {
+                    Ok(BlockPoll::Complete)
+                }
+            }
             poll => Ok(poll),
         }
     }
@@ -1450,14 +1459,6 @@ fn poll_fifo_write_step(
 
 fn fifo_present_state_ready(host: &Sdhci, ready_mask: u32) -> bool {
     host.read_u32(REG_PRESENT_STATE) & ready_mask != 0
-}
-
-fn data_line_inhibited(host: &Sdhci) -> bool {
-    host.read_u32(REG_PRESENT_STATE) & PRESENT_DAT_INHIBIT != 0
-}
-
-fn fifo_write_not_busy(host: &Sdhci) -> bool {
-    host.read_u32(REG_PRESENT_STATE) & PRESENT_DAT0_LINE_SIGNAL_LEVEL != 0
 }
 
 fn poll_fifo_status(
@@ -1675,6 +1676,7 @@ mod tests {
         host.command_state = CommandState::Complete {
             response: Response::Empty,
         };
+        host.write_u32(REG_PRESENT_STATE, PRESENT_DAT0_LINE_SIGNAL_LEVEL);
         host.enable_completion_irq();
         host.irq.state.begin_request();
         let generation = host.irq.state.generation();
@@ -1797,7 +1799,7 @@ mod tests {
     }
 
     #[test]
-    fn fifo_write_complete_accepts_dat0_ready_without_xfer_irq_or_write_ready() {
+    fn fifo_write_complete_waits_while_dat_inhibit_is_set_without_xfer_irq() {
         let mut regs = FakeRegs([0; 0x100]);
         let base = NonNull::new(regs.0.as_mut_ptr()).unwrap();
         let mut host = unsafe { Sdhci::new(base) };
@@ -1809,6 +1811,111 @@ mod tests {
             PRESENT_DAT_INHIBIT | PRESENT_DAT0_LINE_SIGNAL_LEVEL,
         );
 
+        assert_eq!(
+            poll_fifo_write_step(
+                &mut host,
+                ptr,
+                BLOCK_SIZE,
+                BLOCK_SIZE,
+                &mut offset,
+                24,
+                Phase::DataWrite,
+            ),
+            Ok(BlockPoll::Pending)
+        );
+    }
+
+    #[test]
+    fn fifo_multi_block_read_uses_auto_cmd12_and_completes_without_manual_cmd12() {
+        let mut regs = FakeRegs([0; 0x100]);
+        let base = NonNull::new(regs.0.as_mut_ptr()).unwrap();
+        let mut host = unsafe { Sdhci::new(base) };
+        let mut slot = BlockRequestSlot::default();
+        let id = slot
+            .start(BlockTransferMode::Fifo, BlockTransferDirection::Read)
+            .unwrap();
+        let mut buffer = [0u8; 2 * BLOCK_SIZE];
+        let ptr = NonNull::new(buffer.as_mut_ptr()).unwrap();
+
+        let request = host
+            .build_fifo_data_request(
+                &sdmmc_protocol::cmd::cmd18(0x100),
+                ptr,
+                buffer.len(),
+                BLOCK_SIZE as u32,
+                2,
+                id,
+                DataDirection::Read,
+                true,
+            )
+            .unwrap();
+        assert_ne!(host.read_u16(REG_TRANSFER_MODE) & XFER_MODE_AUTO_CMD12, 0);
+
+        let mut pending = Some(request);
+        // Complete CMD18 command phase.
+        host.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_CMD_COMPLETE);
+        assert_eq!(
+            host.poll_block_request(&mut pending, id, &mut slot),
+            Ok(BlockPoll::Pending)
+        );
+
+        // Drain both blocks from the FIFO data port.
+        host.write_u32(REG_PRESENT_STATE, PRESENT_BUFFER_READ_ENABLE);
+        host.write_u32(REG_BUFFER_DATA_PORT, 0x1122_3344);
+        assert_eq!(
+            host.poll_block_request(&mut pending, id, &mut slot),
+            Ok(BlockPoll::Pending)
+        );
+        assert_eq!(
+            host.poll_block_request(&mut pending, id, &mut slot),
+            Ok(BlockPoll::Pending)
+        );
+
+        // While Auto CMD12 is still finishing (CMD_INHIBIT set), transfer stays pending.
+        host.write_u32(REG_PRESENT_STATE, PRESENT_CMD_INHIBIT);
+        host.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_XFER_COMPLETE);
+        assert_eq!(
+            host.poll_block_request(&mut pending, id, &mut slot),
+            Ok(BlockPoll::Pending)
+        );
+
+        // Once Auto CMD12 releases CMD_INHIBIT, request completes without manual CMD12.
+        host.write_u32(REG_PRESENT_STATE, 0);
+        assert_eq!(
+            host.poll_block_request(&mut pending, id, &mut slot),
+            Ok(BlockPoll::Complete)
+        );
+        assert!(pending.is_none());
+        assert_eq!(host.read_u16(REG_COMMAND) >> 8, 18);
+    }
+
+    #[test]
+    fn fifo_write_complete_waits_while_dat0_busy_is_low() {
+        let mut regs = FakeRegs([0; 0x100]);
+        let base = NonNull::new(regs.0.as_mut_ptr()).unwrap();
+        let mut host = unsafe { Sdhci::new(base) };
+        let mut buffer = [0u8; BLOCK_SIZE];
+        let ptr = NonNull::new(buffer.as_mut_ptr()).unwrap();
+        let mut offset = BLOCK_SIZE;
+        // Even if DAT_INHIBIT is clear, DAT0=0 means the SD card is still busy
+        // programming flash, so the write must stay pending.
+        host.write_u32(REG_PRESENT_STATE, 0);
+        assert_eq!(
+            poll_fifo_write_step(
+                &mut host,
+                ptr,
+                BLOCK_SIZE,
+                BLOCK_SIZE,
+                &mut offset,
+                24,
+                Phase::DataWrite,
+            ),
+            Ok(BlockPoll::Pending)
+        );
+
+        // Once the card releases busy (DAT0 high) and both inhibit bits are clear,
+        // the single-block write completes cleanly.
+        host.write_u32(REG_PRESENT_STATE, PRESENT_DAT0_LINE_SIGNAL_LEVEL);
         assert_eq!(
             poll_fifo_write_step(
                 &mut host,

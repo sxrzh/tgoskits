@@ -19,6 +19,9 @@ use super::page::PageCache;
 use crate::os::{memory::PAGE_SIZE, sync::SleepMutex as Mutex};
 
 const DISK_PAGE_CACHE_CAP: usize = 512;
+/// Number of 4 KiB pages to prefetch sequentially per backing `read_at`
+/// (8 pages = 32 KiB = 64 sectors, matching `FIFO_MAX_BLOCKS_PER_REQUEST`).
+const READAHEAD_PAGES: u32 = 8;
 
 #[cfg(feature = "ext4")]
 type CachedFileKey = (usize, u64);
@@ -55,6 +58,7 @@ struct CachedFileShared {
     evict_listeners: Mutex<LinkedList<EvictListenerAdapter>>,
     backing: Option<FileNode>,
     len: AtomicU64,
+    last_read_end_pn: AtomicU64,
 }
 
 impl CachedFileShared {
@@ -67,6 +71,7 @@ impl CachedFileShared {
             evict_listeners: Mutex::new(LinkedList::default()),
             backing: Some(backing),
             len: AtomicU64::new(len),
+            last_read_end_pn: AtomicU64::new(0),
         }
     }
 
@@ -77,6 +82,7 @@ impl CachedFileShared {
             evict_listeners: Mutex::new(LinkedList::default()),
             backing: None,
             len: AtomicU64::new(len),
+            last_read_end_pn: AtomicU64::new(0),
         }
     }
 
@@ -741,18 +747,90 @@ impl CachedFile {
         let mut scratch = PageCache::new()?;
         let mut read = 0;
         let mut current = offset;
+        let max_pages = len.div_ceil(PAGE_SIZE as u64) as u32;
         while current < end {
             let pn = (current / PAGE_SIZE as u64) as u32;
             let page_start = pn as u64 * PAGE_SIZE as u64;
             let page_offset = (current - page_start) as usize;
             let chunk_len = (end - page_start).min(PAGE_SIZE as u64) as usize - page_offset;
 
+            let has_listeners = !self.shared.evict_listeners.lock().is_empty();
             {
                 let _io = self.shared.io_lock.lock();
                 let mut guard = self.shared.page_cache.lock();
-                let page = self.page_or_insert(file, &mut guard, pn, true)?.0;
-                scratch.data()[..chunk_len]
-                    .copy_from_slice(&page.data()[page_offset..page_offset + chunk_len]);
+                if guard.contains(&pn) {
+                    let next = (pn as u64).saturating_add(1);
+                    if self.shared.last_read_end_pn.load(Ordering::Relaxed) < next {
+                        self.shared
+                            .last_read_end_pn
+                            .store(next, Ordering::Relaxed);
+                    }
+                    let page = guard.get_mut(&pn).unwrap();
+                    scratch.data()[..chunk_len]
+                        .copy_from_slice(&page.data()[page_offset..page_offset + chunk_len]);
+                } else {
+                    let prev = self.shared.last_read_end_pn.load(Ordering::Relaxed);
+                    let sequential = pn == 0 || prev == pn as u64;
+                    let batch_pages = if sequential && !has_listeners && !self.in_memory {
+                        let max_batch = READAHEAD_PAGES.min(max_pages.saturating_sub(pn));
+                        let mut count = 1u32;
+                        while count < max_batch && !guard.contains(&(pn + count)) {
+                            count += 1;
+                        }
+                        count
+                    } else {
+                        1
+                    };
+
+                    if batch_pages == 1 {
+                        let page = self.page_or_insert(file, &mut guard, pn, true)?.0;
+                        scratch.data()[..chunk_len]
+                            .copy_from_slice(&page.data()[page_offset..page_offset + chunk_len]);
+                        self.shared
+                            .last_read_end_pn
+                            .store((pn as u64).saturating_add(1), Ordering::Relaxed);
+                    } else {
+                        let batch_bytes =
+                            (batch_pages as usize * PAGE_SIZE).min((len - page_start) as usize);
+                        let mut buf = alloc::vec![0u8; batch_bytes];
+                        let got = file.read_at(&mut buf, page_start)?;
+                        for i in 0..batch_pages {
+                            let cur_pn = pn + i;
+                            let off = i as usize * PAGE_SIZE;
+                            let mut page = PageCache::new()?;
+                            if off < got {
+                                let copy_len = (got - off).min(PAGE_SIZE);
+                                page.data()[..copy_len].copy_from_slice(&buf[off..off + copy_len]);
+                                if copy_len < PAGE_SIZE {
+                                    page.data()[copy_len..].fill(0);
+                                }
+                            } else {
+                                page.data().fill(0);
+                            }
+                            if i == 0 {
+                                scratch.data()[..chunk_len]
+                                    .copy_from_slice(&page.data()[page_offset..page_offset + chunk_len]);
+                            }
+                            if guard.len() >= guard.cap().get()
+                                && let Some((ev_pn, mut ev_page)) = guard.pop_lru()
+                                && ev_page.dirty
+                            {
+                                let ev_start = ev_pn as u64 * PAGE_SIZE as u64;
+                                let ev_len =
+                                    len.saturating_sub(ev_start).min(PAGE_SIZE as u64) as usize;
+                                if ev_len > 0 {
+                                    file.write_at(&ev_page.data()[..ev_len], ev_start)?;
+                                }
+                                ev_page.dirty = false;
+                            }
+                            guard.put(cur_pn, page);
+                        }
+                        self.shared.last_read_end_pn.store(
+                            (pn as u64).saturating_add(batch_pages as u64),
+                            Ordering::Relaxed,
+                        );
+                    }
+                }
             }
 
             // `dst` may point at user memory. Copy after releasing cached-file

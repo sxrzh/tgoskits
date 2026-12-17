@@ -43,6 +43,7 @@ sg2002 = [
 stack-guard-page = ["ax-runtime/stack-guard-page"]
 stack-protector = ["ax-runtime/stack-protector"]
 axtest = []
+race = []
 
 [dependencies]
 ax-alloc = { workspace = true }

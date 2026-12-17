@@ -23,6 +23,7 @@ pub(crate) enum CommandState {
         cmd: Command,
         data: Option<crate::host::PendingData>,
         use_dma: bool,
+        preserve_irq_generation: bool,
         polls: u32,
     },
     Issued {
@@ -63,17 +64,29 @@ impl Sdhci {
     /// Program the command register and leave completion to
     /// [`Sdhci::poll_command`].
     pub fn submit_command(&mut self, cmd: &Command) -> Result<(), Error> {
+        self.submit_command_in_generation(cmd, true)
+    }
+
+    pub(crate) fn submit_chained_command(&mut self, cmd: &Command) -> Result<(), Error> {
+        self.submit_command_in_generation(cmd, false)
+    }
+
+    fn submit_command_in_generation(
+        &mut self,
+        cmd: &Command,
+        begin_irq_generation: bool,
+    ) -> Result<(), Error> {
         if !matches!(self.command_state, CommandState::Idle) {
             return Err(Error::UnsupportedCommand);
         }
         let data = self.pending_data.take();
         info_command_start(self, cmd, data);
-        self.prepare_irq_for_request();
 
         self.command_state = CommandState::WaitingInhibit {
             cmd: *cmd,
             data,
             use_dma: self.use_dma,
+            preserve_irq_generation: !begin_irq_generation,
             polls: 0,
         };
         if let Err(err) = self.poll_command() {
@@ -90,6 +103,7 @@ impl Sdhci {
                 cmd,
                 data,
                 use_dma,
+                preserve_irq_generation,
                 polls,
             } => {
                 if !self.command_can_issue(&cmd, data.is_some()) {
@@ -103,11 +117,12 @@ impl Sdhci {
                         cmd,
                         data,
                         use_dma,
+                        preserve_irq_generation,
                         polls: polls + 1,
                     };
                     return Ok(CommandPoll::Pending);
                 }
-                self.program_command(&cmd, data, use_dma)?;
+                self.program_command(&cmd, data, use_dma, preserve_irq_generation)?;
                 return Ok(CommandPoll::Pending);
             }
             CommandState::Issued { .. } => {}
@@ -347,12 +362,6 @@ impl Sdhci {
         (normal_hw, error_hw)
     }
 
-    fn prepare_irq_for_request(&mut self) {
-        self.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_CLEAR_ALL);
-        self.write_u16(REG_ERROR_INT_STATUS, ERROR_INT_CLEAR_ALL);
-        self.irq.state.begin_request();
-    }
-
     fn translate_error_bits(&self, err: u16, cmd_index: u8) -> Error {
         let ctx = ErrorContext::for_cmd(Phase::ResponseWait, cmd_index);
         if err & (ERROR_INT_CMD_TIMEOUT | ERROR_INT_DATA_TIMEOUT) != 0 {
@@ -449,15 +458,10 @@ impl Sdhci {
         cmd: &Command,
         data: Option<crate::host::PendingData>,
         use_dma: bool,
+        preserve_irq_generation: bool,
     ) -> Result<(), Error> {
         let has_data = data.is_some();
         let data_line = command_uses_data_line(cmd, has_data);
-
-        self.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_CLEAR_ALL);
-        self.write_u16(REG_ERROR_INT_STATUS, ERROR_INT_CLEAR_ALL);
-        // Keep the active request generation alive: the IRQ top-half must be
-        // able to cache this command/data completion for task-side poll.
-        self.irq.state.clear_all();
 
         if let Some(d) = data {
             self.configure_data_phase(d.direction, d.block_size, d.block_count, use_dma);
@@ -465,8 +469,16 @@ impl Sdhci {
             self.write_u16(REG_TRANSFER_MODE, 0);
         }
 
-        self.write_u32(REG_ARGUMENT, cmd.argument);
         let cmd_reg = encode_command(cmd, has_data)?;
+        if !preserve_irq_generation {
+            // Clear status and open a fresh IRQ generation only after inhibit
+            // waits finish and right before ringing the command doorbell, so
+            // trailing IRQs from the previous request cannot leak into this one.
+            self.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_CLEAR_ALL);
+            self.write_u16(REG_ERROR_INT_STATUS, ERROR_INT_CLEAR_ALL);
+            self.irq.state.begin_request();
+        }
+        self.write_u32(REG_ARGUMENT, cmd.argument);
         self.write_u16(REG_COMMAND, cmd_reg);
         if has_data {
             self.active_data_cmd = cmd.index;
@@ -488,11 +500,12 @@ fn transfer_mode(direction: DataDirection, block_count: u32, use_dma: bool) -> u
     let mut mode = XFER_MODE_BLOCK_COUNT_ENABLE;
     if block_count > 1 {
         mode |= XFER_MODE_MULTI_BLOCK;
-        // SG2002 SDHCI requires AUTO_CMD12 for multi-block transfers:
-        // without it the SD card keeps sending data and the controller
-        // never sets XFER_COMPLETE / BUFFER_READ_READY for subsequent blocks.
-        // See sg200x-bsp/src/sdmmc/command.rs CMD18/CMD25 setup.
-        mode |= XFER_MODE_AUTO_CMD12;
+        // SG2002 SDHCI requires Auto CMD12 for multi-block FIFO reads so the
+        // controller stops the card after the last block and asserts XFER_COMPLETE;
+        // multi-block FIFO writes are split to single-block CMD24 at the rdif layer.
+        if matches!(direction, DataDirection::Read) && !use_dma {
+            mode |= XFER_MODE_AUTO_CMD12;
+        }
     }
     if matches!(direction, DataDirection::Read) {
         mode |= XFER_MODE_READ;
@@ -624,11 +637,18 @@ mod tests {
     struct FakeRegs([u8; 0x100]);
 
     #[test]
-    fn multi_block_transfer_mode_leaves_stop_command_to_request_state_machine() {
-        let mode = transfer_mode(DataDirection::Read, 4, false);
+    fn multi_block_transfer_mode_uses_auto_cmd12_only_for_pio_reads() {
+        let pio_read = transfer_mode(DataDirection::Read, 4, false);
+        assert_ne!(pio_read & XFER_MODE_MULTI_BLOCK, 0);
+        assert_ne!(pio_read & XFER_MODE_AUTO_CMD12, 0);
 
-        assert_ne!(mode & XFER_MODE_MULTI_BLOCK, 0);
-        assert_eq!(mode & XFER_MODE_AUTO_CMD12, 0);
+        let dma_read = transfer_mode(DataDirection::Read, 4, true);
+        assert_ne!(dma_read & XFER_MODE_MULTI_BLOCK, 0);
+        assert_eq!(dma_read & XFER_MODE_AUTO_CMD12, 0);
+
+        let pio_write = transfer_mode(DataDirection::Write, 4, false);
+        assert_ne!(pio_write & XFER_MODE_MULTI_BLOCK, 0);
+        assert_eq!(pio_write & XFER_MODE_AUTO_CMD12, 0);
     }
 
     #[test]
@@ -729,6 +749,9 @@ mod tests {
         host.submit_command(&cmd17(0)).unwrap();
         assert_ne!(host.irq.state.generation(), 0);
 
+        // Plain memory does not implement W1C; model the error status cleared by
+        // command submission before delivering an error-free completion.
+        host.write_u16(REG_ERROR_INT_STATUS, 0);
         host.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_CMD_COMPLETE);
         let mut irq = host.irq_endpoint();
         assert_eq!(irq.handle_irq(), crate::Event::CommandComplete);
@@ -737,6 +760,58 @@ mod tests {
             0,
             "IRQ handler must cache completion status for the active generation"
         );
+    }
+
+    #[test]
+    fn irq_handler_preserves_error_without_normal_summary_bit() {
+        let mut regs = FakeRegs([0; 0x100]);
+        let base = NonNull::new(regs.0.as_mut_ptr()).unwrap();
+        let mut host = unsafe { Sdhci::new(base) };
+        host.irq.state.begin_request();
+        host.write_u16(REG_NORMAL_INT_STATUS, 0);
+        host.write_u16(REG_ERROR_INT_STATUS, ERROR_INT_AUTO_CMD);
+
+        let mut irq = host.irq_endpoint();
+        assert_eq!(
+            irq.handle_irq(),
+            crate::Event::Error {
+                normal: NORMAL_INT_ERROR,
+                error: ERROR_INT_AUTO_CMD,
+            }
+        );
+        assert_eq!(host.irq.state.pending_normal(), NORMAL_INT_ERROR);
+        assert_eq!(host.irq.state.pending_error(), ERROR_INT_AUTO_CMD);
+    }
+
+    #[test]
+    fn waiting_inhibit_does_not_cache_trailing_irq_into_new_generation() {
+        let mut regs = FakeRegs([0; 0x100]);
+        let base = NonNull::new(regs.0.as_mut_ptr()).unwrap();
+        let mut host = unsafe { Sdhci::new(base) };
+        host.enable_completion_irq();
+        host.write_u32(REG_PRESENT_STATE, PRESENT_DAT_INHIBIT);
+        host.pending_data = Some(crate::host::PendingData {
+            direction: DataDirection::Write,
+            block_size: 512,
+            block_count: 1,
+        });
+
+        host.submit_command(&sdmmc_protocol::cmd::cmd24(1)).unwrap();
+        assert_eq!(host.irq.state.generation(), 0);
+
+        // A trailing XFER_COMPLETE from the previous CMD24 arrives while the
+        // next CMD24 is still waiting on DAT_INHIBIT; it must not be cached.
+        host.write_u16(REG_ERROR_INT_STATUS, 0);
+        host.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_XFER_COMPLETE);
+        let mut irq = host.irq_endpoint();
+        let _ = irq.handle_irq();
+        assert_eq!(host.irq.state.pending_normal(), 0);
+
+        // Once DAT_INHIBIT clears, programming CMD24 opens a clean generation.
+        host.write_u32(REG_PRESENT_STATE, PRESENT_DAT0_LINE_SIGNAL_LEVEL);
+        assert_eq!(host.poll_command(), Ok(CommandPoll::Pending));
+        assert_ne!(host.irq.state.generation(), 0);
+        assert_eq!(host.irq.state.pending_normal(), 0);
     }
 
     #[test]

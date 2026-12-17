@@ -49,8 +49,10 @@ use crate::{
 static IRQ_CNT: AtomicUsize = AtomicUsize::new(0);
 const PROCFS_INIT_PID: Pid = 1;
 
+#[cfg_attr(feature = "race", allow(dead_code))]
 pub static KALLSYMS: LazyInit<KallsymsMapped<'static>> = LazyInit::new();
 
+#[cfg(not(feature = "race"))]
 fn read_kallsyms() -> KallsymsMapped<'static> {
     unsafe extern "C" {
         fn _stext();
@@ -1632,6 +1634,7 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
         });
     }
 
+    #[cfg(not(feature = "race"))]
     root.add("dynamic_debug", {
         let mut dynamic_debug = DirMapping::new();
 
@@ -1643,22 +1646,26 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
         SimpleDir::new_maker(fs.clone(), Arc::new(dynamic_debug))
     });
 
+    #[cfg(not(feature = "race"))]
     static ALL_SYMS: LazyInit<String> = LazyInit::new();
 
-    let ksym = read_kallsyms();
-    KALLSYMS.init_once(ksym);
+    #[cfg(not(feature = "race"))]
+    {
+        let ksym = read_kallsyms();
+        KALLSYMS.init_once(ksym);
 
-    root.add("kallsyms", {
-        if !ALL_SYMS.is_inited() {
-            ALL_SYMS.init_once(KALLSYMS.dump_all_symbols());
-        }
-        let seq_obj = SeqObject::new(|| Ok(ALL_SYMS.as_str()));
-        SpecialFsFile::new_regular_with_perm(
-            fs.clone(),
-            seq_obj,
-            NodePermission::from_bits_truncate(0o444),
-        )
-    });
+        root.add("kallsyms", {
+            if !ALL_SYMS.is_inited() {
+                ALL_SYMS.init_once(KALLSYMS.dump_all_symbols());
+            }
+            let seq_obj = SeqObject::new(|| Ok(ALL_SYMS.as_str()));
+            SpecialFsFile::new_regular_with_perm(
+                fs.clone(),
+                seq_obj,
+                NodePermission::from_bits_truncate(0o444),
+            )
+        });
+    }
 
     let proc_dir = ProcFsHandler(fs.clone());
     SimpleDir::new_maker(fs, Arc::new(proc_dir.chain(root)))

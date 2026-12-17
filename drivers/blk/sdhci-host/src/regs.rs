@@ -88,7 +88,8 @@ pub(crate) const ERROR_INT_CMD_LINE_MASK: u16 =
 pub(crate) const ERROR_INT_DATA_LINE_MASK: u16 =
     ERROR_INT_DATA_TIMEOUT | ERROR_INT_DATA_CRC | ERROR_INT_DATA_END_BIT;
 
-pub(crate) const ERROR_INT_DATA_OR_ADMA_MASK: u16 = ERROR_INT_DATA_LINE_MASK | ERROR_INT_ADMA;
+pub(crate) const ERROR_INT_DATA_OR_ADMA_MASK: u16 =
+    ERROR_INT_DATA_LINE_MASK | ERROR_INT_ADMA | ERROR_INT_AUTO_CMD;
 
 // ── Host Control 1 ─────────────────────────────────────────────────────
 

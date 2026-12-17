@@ -1,6 +1,7 @@
 //! Basic virtual filesystem support
 
 pub(crate) mod cgroup;
+#[cfg(not(feature = "race"))]
 pub mod debug;
 pub mod dev;
 mod device;
@@ -85,9 +86,12 @@ pub fn mount_all() -> LinuxResult<()> {
 
     let fs = FS_CONTEXT.lock();
     mount_at(&fs, "/dev", dev::new_devfs())?;
-    let usbfs = usbfs::new_usbfs()?;
-    if let Some(dev_usbfs) = usbfs {
-        mount_at(&fs, "/dev/bus/usb", dev_usbfs)?;
+    #[cfg(not(feature = "race"))]
+    {
+        let usbfs = usbfs::new_usbfs()?;
+        if let Some(dev_usbfs) = usbfs {
+            mount_at(&fs, "/dev/bus/usb", dev_usbfs)?;
+        }
     }
 
     let (shm_fs, shm_handle) = tmp::MemoryFs::new_with_handle();
@@ -101,15 +105,18 @@ pub fn mount_all() -> LinuxResult<()> {
     mount_at(&fs, "/proc", proc::new_procfs())?;
 
     mount_at(&fs, "/sys", sysfs::new_sysfs())?;
-    if usbfs::has_manager() {
-        mount_at(&fs, "/sys/bus/usb", usbfs::new_bus_usb_sysfs())?;
-    }
+    #[cfg(not(feature = "race"))]
+    {
+        if usbfs::has_manager() {
+            mount_at(&fs, "/sys/bus/usb", usbfs::new_bus_usb_sysfs())?;
+        }
 
-    mount_at(&fs, "/sys/kernel/debug", debug::new_debugfs())?;
+        mount_at(&fs, "/sys/kernel/debug", debug::new_debugfs())?;
+    }
 
     drop(fs);
 
-    #[cfg(feature = "dev-log")]
+    #[cfg(all(feature = "dev-log", not(feature = "race")))]
     dev::bind_dev_log().expect("Failed to bind /dev/log");
 
     Ok(())

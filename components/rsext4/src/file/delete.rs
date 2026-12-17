@@ -33,6 +33,9 @@ pub fn free_inode<B: BlockDevice>(
 
     *inode = updated_inode;
     inode.i_block = [0; 15];
+    // A cleared i_block is not an extent tree, even in a freed inode;
+    // offline fsck inspects free inode records for table corruption (upstream #2447).
+    inode.i_flags &= !Ext4Inode::EXT4_EXTENTS_FL;
     inode.i_blocks_lo = 0;
     inode.l_i_blocks_high = 0;
     inode.i_size_lo = 0;

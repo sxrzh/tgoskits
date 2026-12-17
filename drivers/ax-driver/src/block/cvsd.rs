@@ -8,7 +8,6 @@ use cv181x_sdhci::rdif as cv181x_rdif;
 use cv181x_sdhci::{
     CV181X_SYSCON_REQUIRED_SIZE, CV181X_TOP_SYSCON_BASE, Cv181xConfig, Cv181xMmio, Cv181xSdhci,
 };
-use dma_api::DeviceDma;
 #[cfg(not(test))]
 use log::{info, warn};
 #[cfg(not(test))]
@@ -93,7 +92,7 @@ fn probe_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         config.has_card_detect_gpio,
     );
 
-    let mut host = unsafe { Cv181xSdhci::new(Cv181xMmio::new(core, syscon), config) };
+    let host = unsafe { Cv181xSdhci::new(Cv181xMmio::new(core, syscon), config) };
     // PIO mode: no ADMA2, no IRQ. Uses FIFO polling for data transfer.
     // This avoids DMA bounce-buffer overhead and IRQ completion complexity.
     let mut card = SdioSdmmc::new_host2(host);
@@ -162,7 +161,11 @@ fn cv181x_config(info: &FdtInfo<'_>) -> Cv181xConfig {
     Cv181xConfig {
         src_frequency_hz: fdt_u32(info, "src-frequency", 375_000_000),
         min_frequency_hz: fdt_u32(info, "min-frequency", 400_000),
-        max_frequency_hz: fdt_u32(info, "max-frequency", 25_000_000),
+        // Cap default SD0 clock to 12.5 MHz (3.3V SDR12 + PAD DS Level2) rather
+        // than 25 MHz, which is marginal on SG2002 boards and causes CRC/retry
+        // errors on writes. Boards with cleaner routing can still override via
+        // the FDT `max-frequency` property.
+        max_frequency_hz: fdt_u32(info, "max-frequency", 12_500_000),
         max_bus_width: cv181x_bus_width(info),
         no_1v8: node.get_property("no-1-8-v").is_some(),
         has_card_detect_gpio: node.get_property("cvi-cd-gpios").is_some()
@@ -283,9 +286,6 @@ fn is_absent_card_init_error(err: Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use core::{num::NonZeroUsize, ptr::NonNull};
-
-    use dma_api::{DmaAllocHandle, DmaConstraints, DmaDirection, DmaMapHandle, DmaOp};
     use sdmmc_protocol::{error::ErrorContext, rdif as protocol_rdif};
 
     use super::*;
@@ -305,56 +305,15 @@ mod tests {
     }
 
     #[test]
-    fn cvsd_block_io_uses_fifo_polling_config() {
+    fn cvsd_block_io_uses_irq_driven_sdmmc_rdif_fifo_config() {
         let config = cvsd_block_config(8);
         let limits = protocol_rdif::queue_limits(&config, config.dma_mask);
 
         assert_eq!(config.name, DEVICE_NAME);
         assert_eq!(config.capacity_blocks, 8);
         assert!(!config.uses_dma());
-        assert!(!config.irq_driven);
-        assert_eq!(limits.max_blocks_per_request, 1);
-        assert_eq!(limits.max_segment_size, protocol_rdif::BLOCK_SIZE);
-    }
-
-    struct TestDma;
-    static TEST_DMA: TestDma = TestDma;
-
-    impl DmaOp for TestDma {
-        fn page_size(&self) -> usize {
-            protocol_rdif::BLOCK_SIZE
-        }
-
-        unsafe fn alloc_contiguous(
-            &self,
-            _constraints: DmaConstraints,
-            _layout: core::alloc::Layout,
-        ) -> Option<DmaAllocHandle> {
-            None
-        }
-
-        unsafe fn dealloc_contiguous(&self, _handle: DmaAllocHandle) {}
-
-        unsafe fn alloc_coherent(
-            &self,
-            _constraints: DmaConstraints,
-            _layout: core::alloc::Layout,
-        ) -> Option<DmaAllocHandle> {
-            None
-        }
-
-        unsafe fn dealloc_coherent(&self, _handle: DmaAllocHandle) {}
-
-        unsafe fn map_streaming(
-            &self,
-            _constraints: DmaConstraints,
-            _addr: NonNull<u8>,
-            _size: NonZeroUsize,
-            _direction: DmaDirection,
-        ) -> Result<DmaMapHandle, dma_api::DmaError> {
-            Err(dma_api::DmaError::NoMemory)
-        }
-
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        assert_eq!(config.irq_driven, CVSD_IRQ_DRIVEN);
+        assert_eq!(limits.max_blocks_per_request, 64);
+        assert_eq!(limits.max_segment_size, protocol_rdif::BLOCK_SIZE * 64);
     }
 }

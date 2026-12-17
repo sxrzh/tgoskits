@@ -397,6 +397,201 @@ fn replay_csum_v3_multi_block_journal_from_debugfs() {
     fs::remove_dir_all(temp_dir).expect("remove temp dir");
 }
 
+struct CrashAfterCommitDev {
+    inner: FileBlockDevice,
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    saw_commit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    captured_writes: std::sync::Arc<std::sync::Mutex<Vec<(u64, Vec<u8>)>>>,
+}
+
+impl CrashAfterCommitDev {
+    fn new(
+        inner: FileBlockDevice,
+        armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        saw_commit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        captured_writes: std::sync::Arc<std::sync::Mutex<Vec<(u64, Vec<u8>)>>>,
+    ) -> Self {
+        Self {
+            inner,
+            armed,
+            saw_commit,
+            captured_writes,
+        }
+    }
+}
+
+impl BlockDevice for CrashAfterCommitDev {
+    fn read(&mut self, buffer: &mut [u8], block_id: AbsoluteBN, count: u32) -> Ext4Result<()> {
+        self.inner.read(buffer, block_id, count)
+    }
+
+    fn write(&mut self, buffer: &[u8], block_id: AbsoluteBN, count: u32) -> Ext4Result<()> {
+        use std::sync::atomic::Ordering;
+        let required = self.inner.block_size as usize * count as usize;
+        if !self.armed.load(Ordering::Relaxed) {
+            return self.inner.write(buffer, block_id, count);
+        }
+        let is_commit = !self.saw_commit.load(Ordering::Relaxed)
+            && count == 1
+            && buffer.len() >= 12
+            && u32::from_be_bytes(buffer[0..4].try_into().unwrap()) == 0xC03B_3998
+            && u32::from_be_bytes(buffer[4..8].try_into().unwrap()) == 2;
+        if self.saw_commit.load(Ordering::Relaxed) {
+            // Drop home-block checkpoint writes and final s_start=0 superblock
+            // update so the image retains an uncheckpointed committed transaction.
+            return Ok(());
+        }
+        self.captured_writes
+            .lock()
+            .unwrap()
+            .push((block_id.raw(), buffer[..required].to_vec()));
+        if is_commit {
+            self.saw_commit.store(true, Ordering::Relaxed);
+        }
+        self.inner.write(buffer, block_id, count)
+    }
+
+    fn open(&mut self) -> Ext4Result<()> {
+        self.inner.open()
+    }
+
+    fn close(&mut self) -> Ext4Result<()> {
+        self.inner.close()
+    }
+
+    fn flush(&mut self) -> Ext4Result<()> {
+        self.inner.flush()
+    }
+
+    fn total_blocks(&self) -> u64 {
+        self.inner.total_blocks()
+    }
+
+    fn block_size(&self) -> u32 {
+        self.inner.block_size()
+    }
+
+    fn current_time(&self) -> Ext4Result<Ext4Timestamp> {
+        self.inner.current_time()
+    }
+}
+
+#[test]
+fn e2fsck_replays_rsext4_committed_journals_after_mid_commit_crash() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    for tool in ["mkfs.ext4", "debugfs", "e2fsck"] {
+        require_tool(tool);
+    }
+
+    for (label, extra_args) in [
+        ("csum-v3", &["-O", "metadata_csum"][..]),
+        ("csum-v3-64bit", &["-O", "metadata_csum,64bit"][..]),
+        ("plain", &["-O", "^metadata_csum"][..]),
+    ] {
+        let (temp_dir, base) = create_ext4_test_image(&format!("rsext4-crash-{label}"), "32M");
+        // Re-format with explicit feature flags for this variant.
+        let mut mkfs = Command::new("mkfs.ext4");
+        mkfs.args(["-F", "-q", "-b", "4096"])
+            .args(extra_args)
+            .arg(&base);
+        run_command(mkfs, &format!("mkfs.ext4 {label}"));
+
+        // First mount+umount once cleanly? No: keep base clean while letting
+        // mount() mark the mounted superblock dirty/recovery on `crashed`, then
+        // overlay ONLY the post-mount journaled transaction (desc+payloads+commit)
+        // onto `base` where home blocks are still uncheckpointed.
+        let crashed = temp_dir.join("crashed.img");
+        fs::copy(&base, &crashed).expect("copy base to crashed");
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let saw_commit = Arc::new(AtomicBool::new(false));
+        let captured_writes = Arc::new(Mutex::new(Vec::new()));
+
+        {
+            let dev = CrashAfterCommitDev::new(
+                FileBlockDevice::open(crashed.clone()),
+                Arc::clone(&armed),
+                Arc::clone(&saw_commit),
+                Arc::clone(&captured_writes),
+            );
+            let mut dev = Jbd2Dev::initial_jbd2dev(0, dev, true);
+            let mut fs = mount(&mut dev).expect("mount image");
+            // Arm crash capture right after mount completes so the next JBD2
+            // commit (carrying `/dir_a` and `/dir_a/hello.txt`) is captured up
+            // through its commit block while its home-block checkpoints are dropped.
+            armed.store(true, Ordering::Relaxed);
+            mkdir(&mut dev, &mut fs, "/dir_a").expect("mkdir /dir_a");
+            mkfile(&mut dev, &mut fs, "/dir_a/hello.txt", None, None).expect("mkfile");
+            let payload = b"journal crash recovery ok";
+            write_file(&mut dev, &mut fs, "/dir_a/hello.txt", 0, payload).expect("write_file");
+            umount(fs, &mut dev).expect("commit through CrashAfterCommitDev");
+        }
+
+        assert!(
+            saw_commit.load(Ordering::Relaxed),
+            "{label}: expected rsext4 to emit a JBD2 commit block"
+        );
+        // Overlay the captured journal blocks onto `base` (which still has its
+        // pre-mount superblock, so mark `crashed`'s post-mount superblock as well
+        // just as a real mounted crash has EXT4_VALID_FS=0 + RECOVER=1 on disk).
+        fs::copy(&crashed, &base).expect("seed crashed image with mounted superblock");
+        {
+            let mut raw = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&base)
+                .expect("open base image for crash overlay");
+            for (blk, data) in captured_writes.lock().unwrap().iter() {
+                raw.seek(SeekFrom::Start(blk * BLOCK_SIZE as u64))
+                    .expect("seek crash overlay");
+                raw.write_all(data).expect("write crash overlay");
+            }
+            raw.sync_all().expect("sync crash overlay");
+        }
+
+        let captured = captured_writes.lock().unwrap();
+        let saw_descriptor = captured.iter().any(|(_, data)| {
+            data.len() >= 12
+                && u32::from_be_bytes(data[0..4].try_into().unwrap()) == 0xC03B_3998
+                && u32::from_be_bytes(data[4..8].try_into().unwrap()) == 1
+        });
+        assert!(
+            saw_descriptor,
+            "{label}: expected rsext4 to write a JBD2 descriptor block before commit"
+        );
+        drop(captured);
+
+        let repair = Command::new("e2fsck")
+            .args(["-fy"])
+            .arg(&base)
+            .output()
+            .expect("run e2fsck -fy");
+        let repair_text = command_text(&repair);
+        assert_eq!(
+            repair.status.code(),
+            Some(0),
+            "{label}: e2fsck -fy should cleanly replay rsext4 transaction\n{repair_text}"
+        );
+        assert!(
+            repair_text.contains("recovering journal"),
+            "{label}: e2fsck -fy should have replayed the journal\n{repair_text}"
+        );
+        assert!(
+            !repair_text.contains("checksum error") && !repair_text.contains("corrupt"),
+            "{label}: e2fsck -fy reported journal checksum/corruption error\n{repair_text}"
+        );
+
+        assert_debugfs_path_exists(&base, "/dir_a");
+        assert_debugfs_path_exists(&base, "/dir_a/hello.txt");
+        e2fsck_readonly_clean(&base, &format!("post-replay {label}"));
+        fs::remove_dir_all(temp_dir).expect("remove temp dir");
+    }
+}
+
 #[test]
 fn e2fsck_clean_after_sparse_extent_truncate_keeps_tree_blocks_counted() {
     for tool in ["mkfs.ext4", "e2fsck", "truncate"] {

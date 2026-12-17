@@ -6,6 +6,7 @@
 #![feature(c_variadic)]
 #![allow(missing_docs)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
+#![cfg_attr(feature = "race", allow(dead_code))]
 
 extern crate alloc;
 extern crate ax_runtime;

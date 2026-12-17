@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=linker.ld");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_RACE");
 
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let linker = format!("{out_dir}/linker.x");

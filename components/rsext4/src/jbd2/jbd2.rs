@@ -9,7 +9,7 @@ use crate::{
     bmalloc::{AbsoluteBN, InodeNumber},
     checksum::jbd2_update_superblock_checksum,
     config::*,
-    crc32c::crc32c::ext4_superblock_has_metadata_csum,
+    crc32c::{crc32c_append, crc32c_init, crc32c::ext4_superblock_has_metadata_csum},
     disknode::*,
     endian::*,
     error::*,
@@ -303,7 +303,7 @@ impl JBD2DEVSYSTEM {
         Some(blocks)
     }
 
-    fn write_journal_superblock_with_mapping<B: BlockDevice>(
+    pub(crate) fn write_journal_superblock_with_mapping<B: BlockDevice>(
         &mut self,
         block_dev: &mut B,
         journal_blocks: &[AbsoluteBN],
@@ -403,6 +403,23 @@ impl JBD2DEVSYSTEM {
             return Ok(false);
         }
 
+        let has_csum_v3 = self.has_incompat_feature(JBD2_FEATURE_INCOMPAT_CSUM_V3);
+        let has_64bit = self.has_incompat_feature(JBD2_FEATURE_INCOMPAT_64BIT);
+        let csum_seed = if has_csum_v3 {
+            crc32c_append(crc32c_init(), &self.jbd2_super_block.s_uuid)
+        } else {
+            0
+        };
+        let tag_size = if has_csum_v3 {
+            JBD2_TAG3_SIZE
+        } else if has_64bit {
+            JBD2_TAG_SIZE + JBD2_TAG_BLOCKNR_HIGH_SIZE
+        } else {
+            JBD2_TAG_SIZE
+        };
+        let desc_tail_size = if has_csum_v3 { 4 } else { 0 };
+        let desc_limit = BLOCK_SIZE - desc_tail_size;
+
         let mut desc_buffer = vec![0; BLOCK_SIZE];
 
         // Build the descriptor block in memory first.
@@ -411,39 +428,92 @@ impl JBD2DEVSYSTEM {
             h_sequence: tid,
             ..Default::default()
         };
-        new_jbd_header.to_disk_bytes(&mut desc_buffer[0..JournalHeaderS::disk_size()]);
+        new_jbd_header.to_disk_bytes(&mut desc_buffer[0..JBD2_DESCRIPTOR_HEADER_SIZE]);
 
         let mut current_offset = JBD2_DESCRIPTOR_HEADER_SIZE;
         let mut first_tag = true;
         // Emit one tag per metadata block queued for this transaction.
+        let mut tag_count = 0usize;
         for (idx, update) in self.commit_queue.iter().enumerate() {
-            // Metadata blocks that begin with the journal magic must be escaped
-            // so replay never mistakes them for journal headers.
-            let mut tag = JournalBlockTagS {
-                t_blocknr: update.0.to_u32()?,
-                t_checksum: 0,
-                t_flags: 0,
-            };
-            let magic: u32 = u32::from_le_bytes(update.1[0..4].try_into().unwrap());
-            if magic == JBD2_MAGIC {
-                tag.t_flags |= JOURNAL_ESCAPE;
+            let needed = tag_size
+                + if first_tag { JBD2_UUID_SIZE } else { 0 };
+            if current_offset + needed > desc_limit {
+                warn!(
+                    "[JBD2 commit] tid={tid} descriptor block full after {tag_count} tags \
+                     (total={}); truncating extra tags in single descriptor",
+                    self.commit_queue.len()
+                );
+                // Mark the previously emitted tag as LAST_TAG so replay stops cleanly.
+                let prev_off = current_offset - tag_size;
+                if has_csum_v3 {
+                    let mut prev =
+                        JournalBlockTag3S::from_disk_bytes(&desc_buffer[prev_off..current_offset]);
+                    prev.t_flags |= u32::from(JBD2_FLAG_LAST_TAG);
+                    prev.to_disk_bytes(&mut desc_buffer[prev_off..current_offset]);
+                } else {
+                    let mut prev =
+                        JournalBlockTagS::from_disk_bytes(&desc_buffer[prev_off..prev_off + JBD2_TAG_SIZE]);
+                    prev.t_flags |= JBD2_FLAG_LAST_TAG;
+                    prev.to_disk_bytes(&mut desc_buffer[prev_off..prev_off + JBD2_TAG_SIZE]);
+                }
+                break;
+            }
+
+            let block_raw = update.0.raw();
+            let block_lo = block_raw as u32;
+            let block_hi = (block_raw >> 32) as u32;
+            let magic: u32 = u32::from_be_bytes(update.1[0..4].try_into().unwrap());
+            let escaped = magic == JBD2_MAGIC;
+            let mut flags: u32 = 0;
+            if escaped {
+                flags |= u32::from(JOURNAL_ESCAPE);
                 debug!("[JBD2 commit] escaping metadata block that begins with journal magic");
             }
-
             if idx == self.commit_queue.len() - 1 {
-                tag.t_flags |= JBD2_FLAG_LAST_TAG;
+                flags |= u32::from(JBD2_FLAG_LAST_TAG);
             }
-
             if !first_tag {
-                tag.t_flags |= JBD2_FLAG_SAME_UUID;
+                flags |= u32::from(JBD2_FLAG_SAME_UUID);
             }
 
             debug!(
-                "[JBD2 commit] tid={} tag_idx={} t_blocknr={} t_flags=0x{:x}",
-                tid, idx, tag.t_blocknr, tag.t_flags,
+                "[JBD2 commit] tid={} tag_idx={} t_blocknr={:#x} t_flags=0x{:x}",
+                tid, idx, block_raw, flags,
             );
-            tag.to_disk_bytes(&mut desc_buffer[current_offset..current_offset + JBD2_TAG_SIZE]);
-            current_offset += JBD2_TAG_SIZE;
+
+            if has_csum_v3 {
+                // Compute v3 per-block CRC32C over the exact (escaped) payload
+                // block that will be written to the journal (matching Linux
+                // jbd2_block_tag_csum / debugfs journal_write -v 3).
+                let mut escaped_buf = [0u8; BLOCK_SIZE];
+                escaped_buf.copy_from_slice(&*update.1);
+                if escaped {
+                    escaped_buf[0..4].fill(0);
+                }
+                let c = crc32c_append(csum_seed, &tid.to_be_bytes());
+                let tag_csum = crc32c_append(c, &escaped_buf);
+                let tag3 = JournalBlockTag3S {
+                    t_blocknr: block_lo,
+                    t_flags: flags,
+                    t_blocknr_high: block_hi,
+                    t_checksum: tag_csum,
+                };
+                tag3.to_disk_bytes(&mut desc_buffer[current_offset..current_offset + JBD2_TAG3_SIZE]);
+                current_offset += JBD2_TAG3_SIZE;
+            } else {
+                let tag = JournalBlockTagS {
+                    t_blocknr: block_lo,
+                    t_checksum: 0,
+                    t_flags: flags as u16,
+                };
+                tag.to_disk_bytes(&mut desc_buffer[current_offset..current_offset + JBD2_TAG_SIZE]);
+                current_offset += JBD2_TAG_SIZE;
+                if has_64bit {
+                    desc_buffer[current_offset..current_offset + JBD2_TAG_BLOCKNR_HIGH_SIZE]
+                        .copy_from_slice(&block_hi.to_be_bytes());
+                    current_offset += JBD2_TAG_BLOCKNR_HIGH_SIZE;
+                }
+            }
 
             if first_tag {
                 desc_buffer[current_offset..current_offset + JBD2_UUID_SIZE]
@@ -451,24 +521,40 @@ impl JBD2DEVSYSTEM {
                 current_offset += JBD2_UUID_SIZE;
                 first_tag = false;
             }
+            tag_count += 1;
+        }
+
+        if has_csum_v3 {
+            // Match Linux jbd2_descriptor_block_csum / e2fsprogs: compute raw
+            // CRC32C seeded with the journal UUID across the entire BLOCK_SIZE
+            // descriptor block while the 4-byte tail field is zeroed.
+            debug_assert_eq!(&desc_buffer[BLOCK_SIZE - 4..BLOCK_SIZE], &[0, 0, 0, 0]);
+            let tail = Jbd2JournalBlockTail {
+                t_checksum: crc32c_append(csum_seed, &desc_buffer),
+            };
+            tail.to_disk_bytes(&mut desc_buffer[BLOCK_SIZE - 4..BLOCK_SIZE]);
         }
 
         // Persist the descriptor first.
         let block_id = self.set_next_log_block_with_mapping(block_dev, journal_blocks)?;
-        debug!("[JBD2 commit] tid={tid} descriptor_block_id={block_id} (absolute)");
+        debug!("[JBD2 commit] tid={tid} descriptor_block_id={block_id} (absolute) tags={tag_count}");
         block_dev.write(&desc_buffer, block_id, 1)?;
 
-        let mut no_escape: Vec<(AbsoluteBN, [u8; BLOCK_SIZE])> = Vec::new();
-        for update in self.commit_queue.iter() {
-            let mut check_data: [u8; BLOCK_SIZE] = [0; BLOCK_SIZE];
-            check_data.copy_from_slice(&*update.1);
-            let magic = u32::from_le_bytes(check_data[0..4].try_into().unwrap());
-            if magic == JBD2_MAGIC {
-                debug!("[JBD2 commit] zero escaped journal magic in payload copy");
-                check_data[0..4].fill(0);
-            }
-            no_escape.push((update.0, check_data));
-        }
+        let no_escape: Vec<(AbsoluteBN, [u8; BLOCK_SIZE])> = self
+            .commit_queue
+            .iter()
+            .take(tag_count)
+            .map(|update| {
+                let mut check_data: [u8; BLOCK_SIZE] = [0; BLOCK_SIZE];
+                check_data.copy_from_slice(&*update.1);
+                let magic = u32::from_be_bytes(check_data[0..4].try_into().unwrap());
+                if magic == JBD2_MAGIC {
+                    debug!("[JBD2 commit] zero escaped journal magic in payload copy");
+                    check_data[0..4].fill(0);
+                }
+                (update.0, check_data)
+            })
+            .collect();
 
         // Then write the journaled metadata payload blocks.
         for (idx, up) in no_escape.iter().enumerate() {
@@ -489,7 +575,7 @@ impl JBD2DEVSYSTEM {
         // for replay on the next mount.
         let mut commit_buffer = [0_u8; BLOCK_SIZE];
 
-        let commit_block = CommitHeader {
+        let mut commit_block = CommitHeader {
             h_header: JournalHeaderS {
                 h_magic: JBD2_MAGIC,
                 h_blocktype: JBD2_BLOCKTYPE_COMMIT,
@@ -502,8 +588,14 @@ impl JBD2DEVSYSTEM {
             h_commit_sec: 0,
             h_commit_nsec: 0,
         };
-
         commit_block.to_disk_bytes(&mut commit_buffer);
+        if has_csum_v3 {
+            // Match Linux jbd2 / e2fsprogs v3 commit block checksum:
+            // raw CRC32C seeded with journal UUID over the commit block with
+            // h_chksum zeroed.
+            commit_block.h_chksum[0] = crc32c_append(csum_seed, &commit_buffer);
+            commit_block.to_disk_bytes(&mut commit_buffer);
+        }
         let commit_block_id = self.set_next_log_block_with_mapping(block_dev, journal_blocks)?;
         debug!("[JBD2 commit] tid={tid} commit_block_id={commit_block_id} (absolute)");
         block_dev.write(&commit_buffer, commit_block_id, 1)?;
@@ -513,7 +605,7 @@ impl JBD2DEVSYSTEM {
         // Checkpoint: write metadata back to home blocks now that the commit
         // record is safely on disk. If the system crashes here the journal
         // replay will redo these writes, so partial checkpoints are safe.
-        for update in self.commit_queue.iter() {
+        for update in self.commit_queue.iter().take(tag_count) {
             debug!("[JBD2 checkpoint] tid={} home_phys_block={}", tid, update.0);
             block_dev.write(&update.1[..], update.0, 1)?;
         }

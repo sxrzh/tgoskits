@@ -1,0 +1,13 @@
+# Competition (race) build for AKA-00-SG2002:
+# - Enables `race` feature (direct akars launch; skips usbfs/kallsyms/kmod/ebpf/perf/tracepoint/debugfs)
+# - Disables Wi-Fi (skips aic8800-wifi firmware upload and SoftAP/DHCP server)
+# - Sets log level to Warn to minimize 115200 serial boot blocking
+features = [
+  "race",
+  "starry-kernel/sg2002",
+  "axplat-dyn/thead-mae",
+  "ax-driver/cvsd",
+  "ax-driver/serial",
+]
+log = "Warn"
+target = "riscv64gc-unknown-none-elf"

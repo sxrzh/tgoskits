@@ -27,14 +27,16 @@ fi
 # startup after rule processing; we don't run udevd.  One empty file per
 # known device node — libudev flips is_initialized=true as soon as the
 # file is openable, regardless of contents.
-mkdir /run 2>/dev/null
-mkdir /run/udev 2>/dev/null
-mkdir /run/udev/data 2>/dev/null
-# Use touch instead of : > redirect — POSIX shell exits on redirect failure
-touch /run/udev/data/c226:0 2>/dev/null || true    # /dev/dri/card0
-touch /run/udev/data/c29:0 2>/dev/null || true     # /dev/fb0 (if present)
+[ -d /run ] || mkdir /run 2>/dev/null
+[ -d /run/udev ] || mkdir /run/udev 2>/dev/null
+[ -d /run/udev/data ] || mkdir /run/udev/data 2>/dev/null
+# Only create missing entries — unconditional `touch` updates ctime and forces
+# a full ext4 sync_to_disk + JBD2 commit on every boot.
+[ -e /run/udev/data/c226:0 ] || touch /run/udev/data/c226:0 2>/dev/null || true    # /dev/dri/card0
+[ -e /run/udev/data/c29:0 ] || touch /run/udev/data/c29:0 2>/dev/null || true      # /dev/fb0 (if present)
 for i in 0 1 2 3 4 5 6 7; do
-    touch "/run/udev/data/c13:$((64 + i))" 2>/dev/null || true
+    f="/run/udev/data/c13:$((64 + i))"
+    [ -e "$f" ] || touch "$f" 2>/dev/null || true
 done
 
 # Visual-CI hook: when run_scenario.sh injects /test_runner.sh into the

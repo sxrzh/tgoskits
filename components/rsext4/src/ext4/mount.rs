@@ -151,6 +151,9 @@ impl Ext4FileSystem {
             warn!("Filesystem is in error state");
         }
 
+        let mut mount_modified_metadata = !options.readonly
+            && ((superblock.s_state & Ext4Superblock::EXT4_VALID_FS) != 0
+                || !superblock.has_feature_incompat(Ext4Superblock::EXT4_FEATURE_INCOMPAT_RECOVER));
         if !options.readonly {
             // Mark the filesystem as "not cleanly unmounted" before any writes.
             Self::dirty_for_mount(&mut superblock);
@@ -283,6 +286,13 @@ impl Ext4FileSystem {
                     // mounting from the recovered on-disk state.
                     fs.reload_after_journal_replay(block_dev)?;
                     fs.clear_recovery_state();
+                    mount_modified_metadata = true;
+                    // Replay finishes the previous mount's recovery. A writable
+                    // journal owner must advertise recovery again before it can
+                    // commit new transactions, including on this replay path.
+                    if !options.readonly && block_dev.is_use_journal() {
+                        fs.set_recovery_state();
+                    }
                 } else if !options.readonly && block_dev.is_use_journal() {
                     fs.set_recovery_state();
                 }
@@ -317,6 +327,7 @@ impl Ext4FileSystem {
                     root_inode.is_dir()
                 );
                 fs.create_root_dir(block_dev).map_err(|_| Ext4Error::io())?;
+                mount_modified_metadata = true;
             }
         }
 
@@ -336,6 +347,7 @@ impl Ext4FileSystem {
                         fs.superblock.s_lpf_ino = ino.raw();
                         if !options.readonly {
                             fs.sync_superblock(block_dev)?;
+                            mount_modified_metadata = true;
                         }
                         info!("/lost+found exists (path resolution, repaired hint inode={ino})");
                     }
@@ -348,7 +360,9 @@ impl Ext4FileSystem {
                             warn!("/lost+found missing and read-only mount cannot create it");
                         } else {
                             info!("/lost+found not found by path scan;will create!");
-                            if create_lost_found_directory(&mut fs, block_dev).is_err() {
+                            if create_lost_found_directory(&mut fs, block_dev).is_ok() {
+                                mount_modified_metadata = true;
+                            } else {
                                 warn!("/lost+found missing and create failed");
                             }
                         }
@@ -465,11 +479,11 @@ impl Ext4FileSystem {
         info!("  - free blocks: {}", fs.superblock.free_blocks_count());
         info!("  - total inodes: {}", fs.superblock.s_inodes_count);
         info!("  - free inodes: {}", fs.superblock.s_free_inodes_count);
-        // Flush metadata once at the end of mount so any replay state changes
-        // or bootstrap repairs are persisted before normal operation begins.
-        // The superblock is written with EXT4_VALID_FS cleared so a later mount
-        // can distinguish an unclean shutdown from a real EXT4_ERROR_FS state.
-        if !options.readonly {
+        // Flush metadata once at the end of mount only when mount actually
+        // changed on-disk state (replay, bootstrap repair, or transitioning a
+        // clean superblock to dirty/recovery state). Skipping redundant mount
+        // flushes on subsequent unclean boots avoids unnecessary block writes.
+        if !options.readonly && mount_modified_metadata {
             fs.sync_filesystem(block_dev)?;
             block_dev.umount_commit();
         }
